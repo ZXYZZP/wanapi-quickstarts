@@ -1,0 +1,8 @@
+{
+  "name": "wanapi-quickstart-node",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "openai": "^4.55.0"
+  }
+}
