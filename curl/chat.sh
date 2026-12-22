@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Minimal WanAPI chat example (OpenAI-compatible).
-# Run:
-#   export WANAPI_KEY=sk-...
-#   bash chat.sh
 set -euo pipefail
 
-curl -sS https://api.wanapis.com/v1/chat/completions \
-  -H "Authorization: Bearer ${WANAPI_KEY:?set WANAPI_KEY first}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "gpt-5.5",
+base=${WANAPI_BASE_URL:-https://api.wanapi.ai/v1}
+# Also try claude-opus-5-5, deepseek-v4 or gemini-4.
+model=${WANAPI_MODEL:-gpt-6.3}
+body=$(python3 -c '
+import json, sys
+print(json.dumps({
+    "model": sys.argv[1],
     "messages": [{"role": "user", "content": "Say hello in one short sentence."}]
-  }' | python3 -c "import sys,json; print(json.load(sys.stdin)['choices'][0]['message']['content'])"
+}))' "$model")
+
+curl -fsS "${base%/}/chat/completions" \
+  -H "Authorization: Bearer ${WANAPI_KEY:?set WANAPI_KEY first}" \
+  -H "Content-Type: application/json" -d "$body" |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
