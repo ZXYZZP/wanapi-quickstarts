@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "wanapis": {
+      "command": "npx",
+      "args": ["-y", "--package=@wanapis/mcp@0.3.0", "wanapis-mcp"],
+      "env": {
+        "WANAPIS_BASE_URL": "https://api.wanapi.ai/v1"
+      }
+    }
+  }
+}

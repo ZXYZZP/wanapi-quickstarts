@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { estimateAndGenerate, serverOptions } from "../mcp/estimate_and_generate.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const temp = mkdtempSync(join(tmpdir(), "wanapi-"));
@@ -58,6 +59,8 @@ test("repository contains no retired IDs, old status host or obsolete payment te
   // Split literals so this file can be scanned as well.
   const forbidden = [
     "gpt-" + "5.5", "claude-sonnet-" + "4.7", "gemini-" + "3.5-flash",
+    "gemini-" + "2.5-pro", "flux-3.1-" + "video", "500" + "+",
+    "gpt" + "专用", "gpt" + "特价", "比官方" + "快", "100%" + " 可用",
     "uptime." + "wanapis.com", "coin" + "base", "usd" + "c",
   ];
   for (const file of files) {
@@ -79,8 +82,99 @@ test("local Markdown links resolve from the containing document", () => {
 });
 
 const globalBase = "https://api.wanapi.ai/v1";
+const mainlandBase = "https://api.wanapis.com/v1";
 const customBase = "https://gateway.invalid/v1";
 const result = "https://media.invalid/output";
+
+const mcpServer = {
+  command: "npx", args: ["-y", "--package=@wanapis/mcp@0.3.0", "wanapis-mcp"],
+  env: { WANAPIS_BASE_URL: globalBase },
+};
+
+test("MCP templates pin the same server and contain no key values", () => {
+  const read = name => readFileSync(join(root, "mcp", name), "utf8");
+  assert.deepEqual(JSON.parse(read("cursor.mcp.json")), { mcpServers: { wanapis: mcpServer } });
+  const toml = read("codex.config.toml");
+  const parsed = run("python3", ["-I", "-B", "-c", [
+    "import json, sys",
+    "if sys.version_info >= (3, 11):",
+    "    import tomllib",
+    "    print(json.dumps(tomllib.loads(sys.stdin.read())))",
+  ].join("\n")], { input: toml });
+  if (parsed) {
+    assert.deepEqual(JSON.parse(parsed), {
+      mcp_servers: { wanapis: { ...mcpServer, env_vars: ["WANAPIS_API_KEY"] } },
+    });
+  } else {
+    // Python < 3.11 has no tomllib. Accept only the known, secret-free template.
+    assert.deepEqual(toml.trim().split(/\r?\n/), [
+      "[mcp_servers.wanapis]", 'command = "npx"',
+      'args = ["-y", "--package=@wanapis/mcp@0.3.0", "wanapis-mcp"]',
+      'env_vars = ["WANAPIS_API_KEY"]', 'env = { WANAPIS_BASE_URL = "https://api.wanapi.ai/v1" }',
+    ]);
+  }
+  const pkg = JSON.parse(read("package.json"));
+  assert.equal(pkg.type, "module");
+  assert.ok(pkg.dependencies["@modelcontextprotocol/sdk"]);
+  assert.deepEqual(serverOptions({}), { ...mcpServer, env: { ...mcpServer.env, WANAPI_API_KEY: "" } });
+  for (const key of ["WANAPIS_API_KEY", "WANAPI_API_KEY", "WANAPI_KEY"]) {
+    const options = serverOptions({ [key]: env.WANAPI_KEY, WANAPI_SITE: "cn" });
+    assert.ok(options.env.WANAPI_API_KEY === env.WANAPI_KEY);
+    assert.equal(options.env.WANAPIS_BASE_URL, mainlandBase);
+    assert.deepEqual(options.args, mcpServer.args);
+  }
+  assert.equal(serverOptions({ WANAPI_BASE_URL: customBase }).env.WANAPIS_BASE_URL, customBase);
+  assert.equal(serverOptions({ WANAPIS_BASE_URL: customBase, WANAPI_SITE: "cn" }).env.WANAPIS_BASE_URL, customBase);
+});
+
+const mcpVideo = { model: "seedance-2.6-flash", seconds: 5, resolution: "720p" };
+function mockMcp(quote, isError = false) {
+  const calls = [];
+  return {
+    calls,
+    async callTool({ name, arguments: args }) {
+      calls.push(name);
+      if (name === "wanapis_estimate_cost") assert.deepEqual(args, mcpVideo);
+      else {
+        assert.equal(name, "wanapis_generate_video");
+        checkBody(args, mcpVideo);
+      }
+      const reply = name === "wanapis_estimate_cost" ? quote : { task_id: "task-42" };
+      return { isError, content: [{ type: "text", text: JSON.stringify(reply) }] };
+    },
+  };
+}
+
+test("MCP estimates first and submits only for an exact interactive yes", async () => {
+  for (const [dryRun, answer] of [[true, "yes"], [false, ""], [false, "no"], [false, "YES"], [false, "yes "], [false, "yes"]]) {
+    const client = mockMcp({ estimate: 1.25, currency: "CNY" });
+    const output = [];
+    const confirm = async () => {
+      assert.equal(dryRun, false);
+      assert.match(output.join("\n"), /1\.25 CNY[\s\S]*USD/);
+      return answer;
+    };
+    await estimateAndGenerate(client, { dryRun, confirm, log: line => output.push(line) });
+    if (!dryRun && answer === "yes") {
+      assert.deepEqual(client.calls, ["wanapis_estimate_cost", "wanapis_generate_video"]);
+      assert.match(output.join("\n"), /task_id=task-42[\s\S]*wanapis_check_task.*billing/);
+    } else {
+      assert.deepEqual(client.calls, ["wanapis_estimate_cost"]);
+      assert.equal(output.at(-1), "No task submitted.");
+    }
+  }
+});
+
+test("MCP stops before confirmation on missing prices, invalid currency and tool errors", async () => {
+  for (const [estimate, currency, isError] of [
+    [null, "CNY"], ["1", "CNY"], [-1, "USD"], [1, ""], [1, "USD", true],
+  ]) {
+    const client = mockMcp({ estimate, currency }, isError);
+    await assert.rejects(estimateAndGenerate(client, { confirm: assert.fail, log: assert.fail }), /estimate/);
+    assert.deepEqual(client.calls, ["wanapis_estimate_cost"]);
+  }
+});
+
 const examples = [
   ["video/seedance-2.6", "/video/generations", {
     model: "seedance-2.6", duration: 5, resolution: "720p", aspect_ratio: "adaptive", generate_audio: true,
@@ -90,6 +184,12 @@ const examples = [
   }],
   ["image/seedream-5.5", "/images/tasks", {
     model: "seedream-5-5", size: "1K", n: 1, output_format: "png",
+  }],
+  ["image/gpt-image-2", "/images/tasks", {
+    model: "gpt-image-2.6-flare", quality: "low", resolution: "1k", size: "1:1", n: 1,
+  }, "generate_async.py"],
+  ["image/flux-3.1", "/images/tasks", {
+    model: "flux-3.1-image", resolution: "1K", quality: "quality", aspect_ratio: "1:1", output_format: "png",
   }],
 ];
 
@@ -109,7 +209,7 @@ def respond(req, **kwargs):
     return io.BytesIO(json.dumps(next(replies)).encode())
 
 with patch("urllib.request.urlopen", respond), patch("time.sleep"), redirect_stderr(io.StringIO()):
-    example = runpy.run_path(sys.argv[1])
+    example = runpy.run_path(sys.argv.pop(1))
     for submission, completed in json.load(sys.stdin):
         replies = iter([submission, {"data": {"status": "IN_PROGRESS", "result_url": "too-early"}}, completed])
         calls.clear()
@@ -129,21 +229,52 @@ with patch("urllib.request.urlopen", respond), patch("time.sleep"), redirect_std
             assert error.code
         else:
             raise AssertionError(payload)
+
+    replies = iter([{"task_id": "task-1"}] + [{"status": "in_progress"}] * 180)
+    calls.clear()
+    try:
+        example["main"]()
+    except SystemExit as error:
+        assert "timed out" in str(error) and len(calls) == 181
+    else:
+        raise AssertionError("Polling did not time out")
 `;
 
-// Shell functions intercept both cURL calls. No server or real API key is needed.
+// Intercept uploads, submissions and polling. No server or real API key is needed.
 const shellMock = `
-sleep() { :; }
+polls=0
+sleep() { polls=$((polls + 1)); }
 curl() {
-  [[ "$*" == *" -H @-"* && "$*" != *"$WANAPI_KEY"* ]] || return 1
-  [[ "$(cat)" == "Authorization: Bearer $WANAPI_KEY" ]] || return 1
+  [[ "$*" != *"$WANAPI_KEY"* ]] || return 1
+  if [[ "$*" == *" -K - "* ]]; then
+    [[ "$(cat)" == 'header = "Authorization: Bearer '"$WANAPI_KEY"'"' ]] || return 1
+  else
+    [[ "$*" == *" -H @-"* && "$(cat)" == "Authorization: Bearer $WANAPI_KEY" ]] || return 1
+  fi
+  if [[ "$*" == *" -F "* ]]; then
+    [[ "$*" == *" $UPLOAD_ENDPOINT -F model=seedance-2.6-flash -F media_type=image -F "* ]] || return 1
+    [[ "\${!#}" == 'file=@"'"$LOCAL_IMAGE"'";type=image/png' ]] || return 1
+    echo upload >> "$BODY_FILE.calls"
+    echo "$UPLOAD_REPLY"
+    return
+  fi
   if [[ "$*" == *" -d "* ]]; then
     [[ "$*" == *" $ENDPOINT "* && "$*" == *"Content-Type: application/json"* ]] || return 1
-    printf '%s' "\${!#}" > "$BODY_FILE"
-    echo '{"data":{"task_id":"task-1"}}'
+    [[ "$*" != *"signed.invalid"* ]] || return 1
+    echo submit >> "$BODY_FILE.calls"
+    local body="\${!#}"
+    if [[ "$body" == @/dev/fd/* ]]; then
+      cat "\${body#@}" > "$BODY_FILE" || return 1
+    else
+      printf '%s' "$body" > "$BODY_FILE"
+    fi
+    if [[ -n \${SYNC_REPLY:-} ]]; then echo "$SYNC_REPLY"
+    else echo '{"data":{"task_id":"task-1"}}'; fi
   else
     [[ "\${!#}" == "$ENDPOINT/task-1" ]] || return 1
-    echo "$COMPLETED"
+    echo poll >> "$BODY_FILE.calls"
+    if [[ $polls == 1 ]]; then echo '{"status":"pending","result_url":"too-early"}'
+    else echo "$COMPLETED"; fi
   fi
 }
 source "$0"
@@ -170,7 +301,7 @@ test("chat cURL reads the Bearer header from stdin", () => {
   assert.equal(stderr, "");
 });
 
-for (const [dir, path, expected] of examples) {
+for (const [dir, path, expected, script = "generate.py"] of examples) {
   const kind = dir.split("/")[0];
   const nested = { result: { [kind + "s"]: [{ url: [result] }] } };
   const cases = [
@@ -183,10 +314,12 @@ for (const [dir, path, expected] of examples) {
   ];
 
   test(`${dir} Python request, polling, envelopes and errors`, () => {
-    for (const base of [globalBase, customBase]) {
-      const lines = run("python3", ["-I", "-B", "-c", pythonMock, dir + "/generate.py"], {
+    const sites = [[globalBase, {}], [customBase, { WANAPI_BASE_URL: customBase + "/" }]];
+    if (dir === "image/flux-3.1" || dir === "image/gpt-image-2") sites.push([mainlandBase, { WANAPI_SITE: "cn" }]);
+    for (const [base, settings] of sites) {
+      const lines = run("python3", ["-I", "-B", "-c", pythonMock, join(dir, script)], {
         input: JSON.stringify(cases),
-        env: base === globalBase ? env : { ...env, WANAPI_BASE_URL: base + "/" },
+        env: { ...env, ...settings },
       }).split("\n");
       assert.equal(lines.length, cases.length);
       for (const line of lines) {
@@ -211,9 +344,155 @@ for (const [dir, path, expected] of examples) {
       stdio: "pipe",
     });
     checkBody(JSON.parse(readFileSync(bodyFile, "utf8")), expected);
+    assert.equal(readFileSync(bodyFile + ".calls", "utf8"), "submit\npoll\npoll\n");
     assert.equal(output, result);
   });
 }
+
+const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 255, 13, 10]);
+const syncBody = { model: "gpt-image-2", size: "1024x1024", n: 1 };
+const signed = "https://signed.invalid/still.png?sig=abc&expires=123";
+const animationBody = {
+  model: "seedance-2.6-flash", duration: 5, resolution: "720p", aspect_ratio: "adaptive",
+  generate_audio: true, reference_images: [signed],
+};
+
+// Exercise argparse and the real file I/O. Decode multipart with an independent MIME parser.
+const mediaCliMock = String.raw`
+import io, json, os, runpy, sys
+from contextlib import redirect_stdout
+from email.parser import BytesParser
+from email.policy import default
+from pathlib import Path
+from unittest.mock import patch
+
+calls = []
+replies = iter(json.load(sys.stdin))
+def respond(req, **kwargs):
+    assert req.get_header("Authorization") == "Bearer " + os.environ["WANAPI_KEY"]
+    calls.append([req.get_method(), req.full_url])
+    if req.data is not None:
+        content_type = req.get_header("Content-type")
+        if req.full_url.endswith("/media"):
+            raw = ("Content-Type: " + content_type + "\r\n\r\n").encode() + req.data
+            form = BytesParser(policy=default).parsebytes(raw)
+            assert form.get_content_type() == "multipart/form-data" and not form.defects
+            parts = list(form.iter_parts())
+            fields = {p.get_param("name", header="content-disposition"): p for p in parts}
+            assert len(parts) == 3 and set(fields) == {"model", "media_type", "file"}
+            assert all(p.get_content_disposition() == "form-data" for p in parts)
+            assert fields["model"].get_content() == "seedance-2.6-flash"
+            assert fields["media_type"].get_content() == "image"
+            assert fields["file"].get_filename() and fields["file"].get_content_type() == "image/png"
+            assert fields["file"].get_payload(decode=True) == Path(sys.argv[-1]).read_bytes()
+        else:
+            assert content_type == "application/json"
+            calls[-1].append(json.loads(req.data))
+    return io.BytesIO(json.dumps(next(replies)).encode())
+
+sys.argv.pop(0)
+out = io.StringIO()
+with patch("urllib.request.urlopen", respond), patch("time.sleep"), redirect_stdout(out):
+    try:
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    except SystemExit as error:
+        assert error.code
+        out.write(str(error.code))
+print(json.dumps([calls, out.getvalue().strip()]))
+`;
+
+function mediaCli(args, replies, settings = {}) {
+  const { status, stdout, stderr } = runPrivate("python3", ["-I", "-B", "-c", mediaCliMock, ...args],
+    settings, JSON.stringify(replies));
+  assert.equal(status, 0, stderr);
+  return JSON.parse(stdout);
+}
+
+test("GPT Image 2 sync Python and cURL save exact bytes or print the URL", () => {
+  const dir = "image/gpt-image-2";
+  const path = "/images/generations";
+  for (const useUrl of [false, true]) {
+    const reply = { data: [useUrl ? { url: result } : { b64_json: png.toString("base64") }] };
+    const output = join(temp, "generated image.png");
+    const [calls, printed] = mediaCli([dir + "/generate_sync.py", "--output", output], [reply],
+      { WANAPI_OUTPUT: join(temp, "unused.png"), WANAPI_SITE: useUrl ? "cn" : "global" });
+    checkBody(calls[0].pop(), syncBody);
+    assert.deepEqual(calls, [["POST", (useUrl ? mainlandBase : globalBase) + path]]);
+    assert.equal(printed, useUrl ? result : output);
+    if (!useUrl) {
+      assert.deepEqual(readFileSync(output), png);
+      rmSync(output);
+    }
+    assert.ok(!existsSync(output) && !existsSync(join(temp, "unused.png")));
+
+    const bodyFile = join(temp, "sync-" + useUrl + ".json");
+    const { status, stdout, stderr } = runPrivate("bash", ["-c", shellMock, dir + "/generate.sh", "--sync"], {
+      WANAPI_OUTPUT: output, WANAPI_SITE: "cn", WANAPI_BASE_URL: useUrl ? "" : customBase + "/",
+      ENDPOINT: (useUrl ? mainlandBase : customBase) + path,
+      BODY_FILE: bodyFile, SYNC_REPLY: JSON.stringify(reply),
+    });
+    assert.equal(status, 0, stderr);
+    assert.equal(stdout.trim(), useUrl ? result : output);
+    checkBody(JSON.parse(readFileSync(bodyFile, "utf8")), syncBody);
+    assert.equal(readFileSync(bodyFile + ".calls", "utf8"), "submit\n");
+    if (!useUrl) {
+      assert.deepEqual(readFileSync(output), png);
+      rmSync(output);
+    }
+    assert.ok(!existsSync(output));
+  }
+});
+
+test("FLUX --animate validates the upload before submitting exactly one Seedance video", () => {
+  const dir = "image/flux-3.1";
+  const local = join(temp, "local still,1.png");
+  writeFileSync(local, png);
+  const completed = { data: { status: "SUCCESS", data: { result: { videos: [{ url: [result + ".mp4"] }] } } } };
+  for (const [index, upload] of [{ url: signed }, { data: { url: signed } }, { url: "" }].entries()) {
+    const valid = index !== 2;
+    const base = index === 1 ? mainlandBase : customBase;
+    const settings = { WANAPI_SITE: "cn", WANAPI_BASE_URL: index === 1 ? "" : customBase + "/" };
+    const endpoint = base + "/video/generations";
+    const poll = ["GET", endpoint + "/task-1"];
+    const [calls, printed] = mediaCli([dir + "/generate.py", "--animate", local], [
+      upload, { data: { task_id: "task-1" } }, { status: "pending", result_url: "too-early" }, completed,
+    ], settings);
+    if (valid) checkBody(calls[1].pop(), animationBody);
+    const expected = [["POST", base + "/media"]];
+    if (valid) expected.push(["POST", endpoint], poll, poll);
+    assert.deepEqual(calls, expected);
+    assert.equal(printed, valid ? result + ".mp4" : "Upload returned no temporary URL");
+
+    const bodyFile = join(temp, "video-" + index + ".json");
+    const args = index === 1 ? [local] : ["--animate", local];
+    const { status, stdout, stderr } = runPrivate("bash", ["-c", shellMock, dir + "/generate.sh", ...args], {
+      ...settings, ENDPOINT: endpoint, LOCAL_IMAGE: local, BODY_FILE: bodyFile,
+      UPLOAD_ENDPOINT: base + "/media", UPLOAD_REPLY: JSON.stringify(upload), COMPLETED: JSON.stringify(completed),
+    });
+    assert.equal(status, valid ? 0 : 1, stderr);
+    assert.equal(stdout.trim(), valid ? result + ".mp4" : "");
+    assert.doesNotMatch(stderr, /signed\.invalid/);
+    assert.equal(readFileSync(bodyFile + ".calls", "utf8"), valid ? "upload\nsubmit\npoll\npoll\n" : "upload\n");
+    if (valid) checkBody(JSON.parse(readFileSync(bodyFile, "utf8")), animationBody);
+    else assert.match(stderr, /no temporary URL/);
+  }
+});
+
+test("media scripts reject invalid arguments and unsafe cURL config values before any request", () => {
+  const mock = 'curl() { echo "unexpected request" >&2; return 1; }\nsource "$0"';
+  for (const [script, flag] of [["image/gpt-image-2/generate.sh", "--syn"], ["image/flux-3.1/generate.sh", "--animate"]]) {
+    for (const [args, settings, message] of [
+      [[flag], {}, /Usage:/],
+      [[], { WANAPI_KEY: env.WANAPI_KEY + '\n"' }, /Invalid WANAPI_KEY/],
+    ]) {
+      const { status, stdout, stderr } = runPrivate("bash", ["-c", mock, script, ...args], settings);
+      assert.equal(status, 1);
+      assert.equal(stdout, "");
+      assert.match(stderr, message);
+      assert.doesNotMatch(stderr, /unexpected request/);
+    }
+  }
+});
 
 const agentDir = "agent-onboarding";
 test("agent quickstart files are present and all cURL examples keep headers off argv", () => {
@@ -225,9 +504,10 @@ test("agent quickstart files are present and all cURL examples keep headers off 
     const source = readFileSync(join(root, file), "utf8");
     assert.match(source, /^set \+x\nset -euo pipefail$/m);
     const commands = source.replace(/^\s*#.*$/gm, "").replace(/\\\n/g, " ");
-    assert.match(commands, /printf [^|]+\|\s*curl -fsS -H @-/);
+    const usesConfig = file === "image/flux-3.1/generate.sh" || file === "image/gpt-image-2/generate.sh";
+    assert.match(commands, usesConfig ? /printf [^|]+\|\s*curl -q -fsS -K -/ : /printf [^|]+\|\s*curl -fsS -H @-/);
     for (const [, args] of commands.matchAll(/\bcurl\s+([^|\n]+)/g)) {
-      assert.match(args, /-H @-/);
+      assert.match(args, usesConfig ? /-K -/ : /-H @-/);
       assert.doesNotMatch(args, /\$(?:\{)?(?:key|setup|auth|WANAPI_KEY)\b|Authorization:|X-WanAPI-Setup:/i);
     }
   }
