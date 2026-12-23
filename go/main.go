@@ -1,47 +1,62 @@
-// Minimal WanAPI chat example (raw HTTP, OpenAI-compatible, stdlib only).
-// Run:
-//   export WANAPI_KEY=sk-...
-//   go run main.go
+// Minimal WanAPI chat example using only the Go standard library.
 package main
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
+	"log"
 	"net/http"
 	"os"
+	"strings"
 )
 
 func main() {
+	key := os.Getenv("WANAPI_KEY")
+	if key == "" {
+		log.Fatal("Set WANAPI_KEY first")
+	}
+	base := os.Getenv("WANAPI_BASE_URL")
+	if base == "" {
+		base = "https://api.wanapi.ai/v1"
+	}
+	model := os.Getenv("WANAPI_MODEL")
+	if model == "" {
+		model = "gpt-6.3" // Also try claude-opus-5-5, deepseek-v4 or gemini-4.
+	}
 	payload, _ := json.Marshal(map[string]any{
-		"model": "gpt-5.5", // any id from https://wanapi.ai/model
+		"model": model,
 		"messages": []map[string]string{
 			{"role": "user", "content": "Say hello in one short sentence."},
 		},
 	})
 
-	req, _ := http.NewRequest("POST", "https://api.wanapis.com/v1/chat/completions", bytes.NewReader(payload))
-	req.Header.Set("Authorization", "Bearer "+os.Getenv("WANAPI_KEY"))
+	url := strings.TrimRight(base, "/") + "/chat/completions"
+	req, err := http.NewRequest("POST", url, bytes.NewReader(payload))
+	if err != nil {
+		log.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		panic(err)
+		log.Fatal(err)
 	}
 	defer resp.Body.Close()
-
-	raw, _ := io.ReadAll(resp.Body)
-	var parsed struct {
+	if resp.StatusCode != http.StatusOK {
+		log.Fatal(resp.Status)
+	}
+	var result struct {
 		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
+			Message struct{ Content string }
+		}
 	}
-	if json.Unmarshal(raw, &parsed) == nil && len(parsed.Choices) > 0 {
-		fmt.Println(parsed.Choices[0].Message.Content)
-		return
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		log.Fatal(err)
 	}
-	fmt.Println(string(raw))
+	if len(result.Choices) == 0 {
+		log.Fatal("No chat choices returned")
+	}
+	fmt.Println(result.Choices[0].Message.Content)
 }
