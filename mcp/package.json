@@ -1,0 +1,9 @@
+{
+  "name": "wanapi-quickstart-mcp",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0"
+  }
+}

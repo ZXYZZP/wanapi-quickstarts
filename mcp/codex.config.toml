@@ -1,0 +1,5 @@
+[mcp_servers.wanapis]
+command = "npx"
+args = ["-y", "--package=@wanapis/mcp@0.3.0", "wanapis-mcp"]
+env_vars = ["WANAPIS_API_KEY"]
+env = { WANAPIS_BASE_URL = "https://api.wanapi.ai/v1" }

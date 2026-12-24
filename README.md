@@ -1,18 +1,24 @@
 # WanAPI quickstarts
 
-Open an agent account, handle HTTP 402, send a chat request, generate a video,
-or create an image. Use each site's API key with its matching base URL.
+**Zero-login Agent Onboarding + HTTP 402 + Multi-modal (Text/Image/Video) in one MCP**
+
+[Connect `@wanapis/mcp@0.3.0`](mcp/) to Claude Code, Codex, Cursor or Windsurf.
+Start without a key for onboarding, discover text models and estimate a video
+before spending. For authenticated calls, pair each site's key with its base URL.
 
 | Site | API base URL | Billing |
 | --- | --- | --- |
 | [WanAPI Global](https://wanapi.ai) (default) | `https://api.wanapi.ai/v1` | Stripe USD prepaid usage-based billing |
 | [WanAPI Mainland China](https://wanapis.com) | `https://api.wanapis.com/v1` | Alipay top-ups (支付宝充值) |
 
+Only a human confirms payment at the hosted checkout. There are no automatic top-ups.
+
 ## Example directories
 
+- [mcp/](mcp/) includes client configs, the offline guide command and an interactive video estimate.
 - [agent-onboarding/](agent-onboarding/) covers account setup, human checkout and a single safe retry.
 - Chat examples live in [curl/](curl/), [python/](python/), [node/](node/) and [go/](go/).
-- [image/](image/) and [video/](video/) cover asynchronous media tasks.
+- [image/](image/) and [video/](video/) cover synchronous PNGs, asynchronous tasks and image-to-video.
 
 ## Run an example
 
@@ -30,10 +36,12 @@ export WANAPI_KEY
 # export WANAPI_BASE_URL='https://api.wanapis.com/v1'
 ```
 
-Run commands from the repository root. Each media command submits a separate billable task. Choose either Python or cURL.
+Run commands from the repository root. The MCP dry run requests a live quote
+only. Each direct media command submits a separate billable task. Choose either Python or cURL.
 
 | Example | Requirements or setup | Run |
 | --- | --- | --- |
+| [MCP · estimate before generating](mcp/) | Node.js 22+, `npm install --prefix mcp` | `node mcp/estimate_and_generate.mjs --dry-run` |
 | [Agent onboarding · hosted checkout](agent-onboarding/) | Python 3 or Bash with cURL, jq and OpenSSL | `python3 agent-onboarding/bootstrap.py` or `./agent-onboarding/bootstrap.sh` |
 | [HTTP 402 recovery · OpenAI or Anthropic](agent-onboarding/http402_recovery.mjs) | Node.js 18+ and a matching key | `node agent-onboarding/http402_recovery.mjs` |
 | [Chat · cURL](curl/chat.sh) | Bash, cURL, Python 3 | `bash curl/chat.sh` |
@@ -43,23 +51,29 @@ Run commands from the repository root. Each media command submits a separate bil
 | [Video · Seedance 2.6](video/seedance-2.6/) | Python 3 | `python3 video/seedance-2.6/generate.py` or `bash video/seedance-2.6/generate.sh` |
 | [Video · Kling v4](video/kling-v4/) | Python 3 | `python3 video/kling-v4/generate.py` or `bash video/kling-v4/generate.sh` |
 | [Image · Seedream 5.5](image/seedream-5.5/) | Python 3 | `python3 image/seedream-5.5/generate.py` or `bash image/seedream-5.5/generate.sh` |
+| [Image · GPT Image 2](image/gpt-image-2/) | Python 3 | `python3 image/gpt-image-2/generate_sync.py` or `python3 image/gpt-image-2/generate_async.py` |
+| [Image to video · FLUX 3.1 and Seedance 2.6 Flash](image/flux-3.1/) | Python 3, local PNG for animation | `python3 image/flux-3.1/generate.py` or `python3 image/flux-3.1/generate.py --animate still.png` |
 
 Chat prints one short reply. The default model is `gpt-6.3`. To switch models, set
 `WANAPI_MODEL` to `claude-opus-5-5`, `deepseek-v4`, `gemini-4`, or another chat ID from the [model catalog](https://wanapi.ai/model).
 
-Each media example uses its own model, polls the task, and prints the result URL.
-The Python versions use only the standard library. The Bash versions use cURL for HTTP and the adjacent `generate.py` for JSON parsing.
+Async examples poll and print the result URL. Synchronous GPT Image 2 saves
+a PNG or prints a returned URL. The Python media scripts use only the standard
+library. Bash uses cURL for HTTP and the adjacent Python scripts for JSON.
 
 ## Agent discovery
 
 Start with the [onboarding guide](https://wanapi.ai/docs/agent-onboarding.md),
 [SKILL.md](https://wanapi.ai/SKILL.md), [OpenAPI schema](https://wanapi.ai/openapi.json)
 and [llms.txt](https://wanapi.ai/llms.txt). The [`@wanapis/mcp` server](https://github.com/ZXYZZP/wanapis-mcp)
-provides `provision_api_key`, `list_models`, `create_topup` and `check_payment_status`.
-For terminal use, run `wanapi-agent --help` with the CLI installed.
+provides `provision_api_key`, `list_models`, `create_topup`, `check_payment_status`
+and [eight media tools](mcp/#estimate-and-generate). For terminal use, run
+`wanapi-agent --help` with the CLI installed.
 
 ## Resources
 
+- Compare [multimodal API pricing](https://wanapi.ai/compare/multimodal-api-pricing) and [video generation API pricing](https://wanapi.ai/compare/video-generation-api-pricing).
+- Compare [GPT Image 2 pricing](https://wanapi.ai/compare/gpt-image-2-api-pricing) and [FLUX 3.1 pricing](https://wanapi.ai/compare/flux-3-1-api-pricing).
 - Check [pricing](https://wanapi.ai/pricing) and [service status](https://status.wanapi.ai).
 - Contact [support@wanapi.ai](mailto:support@wanapi.ai).
 
